@@ -23,35 +23,51 @@ jobs:
     steps:
       - name: Determine release tag
         id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.tag }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
           else
-            TAG="${{ github.event.release.tag_name }}"
+            TAG="$RELEASE_TAG"
+          fi
+          if [ -z "$TAG" ]; then
+            echo "::error::Could not determine release tag."
+            exit 1
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "Mirroring release tag: ${TAG}"
 
       - name: Download release assets from GitHub
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          REPO: ${{ github.repository }}
         run: |
           mkdir -p ./assets
-          gh release download "${{ steps.meta.outputs.tag }}" \
-            --repo "${{ github.repository }}" \
+          gh release download "$TAG" \
+            --repo "$REPO" \
             --dir ./assets \
             --clobber
           rm -f ./assets/SHA256SUMS.txt
           ls -lh ./assets
 
       - name: Generate SHA256SUMS.txt and attach to GitHub Release
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          REPO: ${{ github.repository }}
         run: |
           cd ./assets
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          gh release upload "${{ steps.meta.outputs.tag }}" ./SHA256SUMS.txt \
-            --repo "${{ github.repository }}" \
+          gh release upload "$TAG" ./SHA256SUMS.txt \
+            --repo "$REPO" \
             --clobber
 
       - name: Upload mirrored files to ModelScope Dataset
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
           if [ -z "${MODELSCOPE_TOKEN:-}" ]; then
             echo "::error::MODELSCOPE_TOKEN secret is not set in repository Settings -> Secrets -> Actions."
@@ -59,7 +75,7 @@ jobs:
           fi
           python3 -m pip install --no-cache-dir -U modelscope
           set +e
-          TAG="${{ steps.meta.outputs.tag }}" python3 - <<'PY'
+          python3 - <<'PY'
           import os
           from modelscope.hub.api import HubApi
 
@@ -102,21 +118,25 @@ jobs:
             git config user.email "release@ai2g.com"
             git lfs install --local
             git lfs track "*.a2gp" "*.exe" "*.dmg" "*.AppImage" "*.apk" "*.zip" "*.tar.gz"
-            mkdir -p "releases/${{ steps.meta.outputs.tag }}"
-            cp -f ../assets/* "releases/${{ steps.meta.outputs.tag }}/"
-            git add .gitattributes "releases/${{ steps.meta.outputs.tag }}/"
+            mkdir -p "releases/${TAG}"
+            cp -f ../assets/* "releases/${TAG}/"
+            git add .gitattributes "releases/${TAG}/"
             if git diff --cached --quiet; then
               echo "No changes to push to ModelScope."
             else
-              git commit -m "Mirror GitHub release ${{ steps.meta.outputs.tag }} from ai2g-official/ai2g-releases"
+              git commit -m "Mirror GitHub release ${TAG} from ai2g-official/ai2g-releases"
               GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$ASKPASS_SCRIPT" \
                 git push origin HEAD:master
             fi
           fi
 
       - name: Print releases.json snippet to Job Summary
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          REPO: ${{ github.repository }}
+          MS: ${{ env.MS_DATASET }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}" REPO="${{ github.repository }}" MS="${{ env.MS_DATASET }}" python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
           import hashlib, json, os
 
           tag = os.environ["TAG"]
