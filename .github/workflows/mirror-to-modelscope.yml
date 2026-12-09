@@ -1,0 +1,113 @@
+name: Mirror Release to ModelScope
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to mirror (e.g. showcase-v1.0 or v0.9.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MODELSCOPE_TOKEN: ${{ secrets.MODELSCOPE_TOKEN }}
+      MS_DATASET: "GuanyiAI/ai2g-releases"
+    steps:
+      - name: Determine release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${{ github.event.release.tag_name }}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Mirroring release tag: ${TAG}"
+
+      - name: Download release assets from GitHub
+        run: |
+          mkdir -p ./assets
+          gh release download "${{ steps.meta.outputs.tag }}" \
+            --repo "${{ github.repository }}" \
+            --dir ./assets \
+            --clobber
+          rm -f ./assets/SHA256SUMS.txt
+          ls -lh ./assets
+
+      - name: Generate SHA256SUMS.txt and attach to GitHub Release
+        run: |
+          cd ./assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "${{ steps.meta.outputs.tag }}" ./SHA256SUMS.txt \
+            --repo "${{ github.repository }}" \
+            --clobber
+
+      - name: Upload mirrored files to ModelScope Dataset
+        run: |
+          if [ -z "${MODELSCOPE_TOKEN:-}" ]; then
+            echo "::error::MODELSCOPE_TOKEN secret is not set in repository Settings -> Secrets -> Actions."
+            exit 1
+          fi
+          python3 -m pip install --no-cache-dir -U modelscope
+          TAG="${{ steps.meta.outputs.tag }}" python3 - <<'PY'
+          import os
+          from modelscope.hub.api import HubApi
+
+          tag = os.environ["TAG"]
+          token = os.environ["MODELSCOPE_TOKEN"]
+          repo_id = os.environ["MS_DATASET"]
+
+          api = HubApi()
+          api.login(token)
+          api.upload_folder(
+              repo_id=repo_id,
+              repo_type="dataset",
+              folder_path="./assets",
+              path_in_repo=f"releases/{tag}",
+              commit_message=f"Mirror GitHub release {tag} from ai2g-official/ai2g-releases",
+          )
+          print(f"Uploaded ./assets to modelscope://{repo_id}/releases/{tag}")
+          PY
+
+      - name: Print releases.json snippet to Job Summary
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}" REPO="${{ github.repository }}" MS="${{ env.MS_DATASET }}" python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import hashlib, json, os
+
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+          ms = os.environ["MS"]
+
+          rows = []
+          for name in sorted(os.listdir("./assets")):
+              if name == "SHA256SUMS.txt":
+                  continue
+              fp = os.path.join("./assets", name)
+              h = hashlib.sha256()
+              with open(fp, "rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              rows.append({
+                  "fileName": name,
+                  "tag": tag,
+                  "sizeBytes": os.path.getsize(fp),
+                  "published": True,
+                  "globalUrl": f"https://github.com/{repo}/releases/download/{tag}/{name}",
+                  "cnUrl": f"https://modelscope.cn/datasets/{ms}/resolve/master/releases/{tag}/{name}",
+                  "sha256": h.hexdigest().upper(),
+              })
+
+          print(f"### Mirrored `{tag}` ({repo} -> {ms})\n")
+          print("```json")
+          print(json.dumps(rows, indent=2, ensure_ascii=False))
+          print("```")
+          PY
