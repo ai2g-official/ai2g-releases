@@ -58,6 +58,7 @@ jobs:
             exit 1
           fi
           python3 -m pip install --no-cache-dir -U modelscope
+          set +e
           TAG="${{ steps.meta.outputs.tag }}" python3 - <<'PY'
           import os
           from modelscope.hub.api import HubApi
@@ -66,17 +67,52 @@ jobs:
           token = os.environ["MODELSCOPE_TOKEN"]
           repo_id = os.environ["MS_DATASET"]
 
-          api = HubApi()
-          api.login(token)
+          # Pass token directly without api.login() so fine-grained tokens without /users/me scope still work
+          api = HubApi(token=token)
           api.upload_folder(
               repo_id=repo_id,
               repo_type="dataset",
               folder_path="./assets",
               path_in_repo=f"releases/{tag}",
+              token=token,
               commit_message=f"Mirror GitHub release {tag} from ai2g-official/ai2g-releases",
           )
-          print(f"Uploaded ./assets to modelscope://{repo_id}/releases/{tag}")
+          print(f"Uploaded ./assets via SDK to modelscope://{repo_id}/releases/{tag}")
           PY
+          SDK_RC=$?
+          set -e
+          if [ "$SDK_RC" -ne 0 ]; then
+            echo "SDK upload failed (rc=$SDK_RC); falling back to git + git-lfs HTTPS push..."
+            git lfs version
+            ASKPASS_SCRIPT="$(mktemp)"
+            cat > "$ASKPASS_SCRIPT" <<'SH'
+          #!/bin/sh
+          case "$1" in
+            *Username*) echo "oauth2" ;;
+            *Password*) echo "$MODELSCOPE_TOKEN" ;;
+            *) echo "" ;;
+          esac
+          SH
+            chmod 700 "$ASKPASS_SCRIPT"
+            trap 'rm -f "$ASKPASS_SCRIPT"' EXIT
+            GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$ASKPASS_SCRIPT" GIT_LFS_SKIP_SMUDGE=1 \
+              git clone --depth 1 "https://www.modelscope.cn/datasets/${MS_DATASET}.git" ./ms-repo
+            cd ./ms-repo
+            git config user.name "ai2g-release"
+            git config user.email "release@ai2g.com"
+            git lfs install --local
+            git lfs track "*.a2gp" "*.exe" "*.dmg" "*.AppImage" "*.apk" "*.zip" "*.tar.gz"
+            mkdir -p "releases/${{ steps.meta.outputs.tag }}"
+            cp -f ../assets/* "releases/${{ steps.meta.outputs.tag }}/"
+            git add .gitattributes "releases/${{ steps.meta.outputs.tag }}/"
+            if git diff --cached --quiet; then
+              echo "No changes to push to ModelScope."
+            else
+              git commit -m "Mirror GitHub release ${{ steps.meta.outputs.tag }} from ai2g-official/ai2g-releases"
+              GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$ASKPASS_SCRIPT" \
+                git push origin HEAD:master
+            fi
+          fi
 
       - name: Print releases.json snippet to Job Summary
         run: |
